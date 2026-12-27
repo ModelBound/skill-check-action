@@ -1,13 +1,13 @@
 name: ModelBound Skill Check
-description: Lint, trust-score, and optimize-dry-run agent skills on changed files in CI
+description: Checks agent skills and rules in a pull request for unsafe commands, leaked keys and endless retries. No account needed.
 branding:
   icon: shield
   color: blue
 inputs:
   mode:
-    description: "Check mode: lint (local only), trust, optimize, or full (trust + optimize dry-run + badge report)"
+    description: "check (default, no account): runs on the GitHub runner. trust, optimize or full also use the paid ModelBound platform and need MODELBOUND_API_KEY. lint is the older local check."
     required: false
-    default: full
+    default: check
   skills-glob:
     description: "Newline- or comma-separated globs for skill files (relative to repo root)"
     required: false
@@ -18,8 +18,25 @@ inputs:
       .claude/skills/**/SKILL.md
       .kiro/skills/**/*.md
       .github/skills/**/SKILL.md
+      .agents/skills/**/SKILL.md
+      **/SKILL.md
+      **/CLAUDE.md
+      **/AGENTS.md
+      .cursorrules
+  strict:
+    description: "check mode: fail on warnings too"
+    required: false
+    default: "false"
+  cli-version:
+    description: "check mode: modelbound version to run"
+    required: false
+    default: latest
+  github-token:
+    description: "Used to post the pull request comment"
+    required: false
+    default: ${{ github.token }}
   publish-report:
-    description: "Publish a public CI report for README badges"
+    description: "Platform modes only: publish a public report for README badges"
     required: false
     default: "true"
   api-url:
@@ -31,7 +48,7 @@ inputs:
     required: false
     default: "0"
   comment:
-    description: "Post or update a PR comment with results"
+    description: "Post or update a PR comment with results. Needs pull-requests: write"
     required: false
     default: "true"
   mcp-version:
@@ -61,7 +78,7 @@ runs:
     - name: Set up Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: "24"
+        node-version: "22"
     - name: Run ModelBound skill check
       shell: bash
       env:
@@ -71,8 +88,10 @@ runs:
         INPUT_API_URL: ${{ inputs.api-url }}
         INPUT_MIN_TRUST: ${{ inputs.min-trust }}
         INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_CLI_VERSION: ${{ inputs.cli-version }}
         INPUT_MCP_VERSION: ${{ inputs.mcp-version }}
         INPUT_SCAN_ALL_ON_MAIN: ${{ inputs.scan-all-on-main }}
         MODELBOUND_API_KEY: ${{ env.MODELBOUND_API_KEY }}
-        GITHUB_TOKEN: ${{ env.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: node "${{ github.action_path }}/run.mjs"

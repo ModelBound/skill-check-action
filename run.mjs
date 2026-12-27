@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * ModelBound skill-check-action runner.
- * Tier 1: modelbound-mcp lint (no API key)
- * Tier 2–3: POST /api/cli/skill-audit (requires MODELBOUND_API_KEY)
+ * check (default): modelbound check on the runner. No API key, so it also works on forks.
+ * trust, optimize, full: POST /api/cli/skill-audit (paid platform, needs MODELBOUND_API_KEY)
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -11,7 +11,7 @@ import { execSync, spawnSync } from "node:child_process";
 
 const COMMENT_MARKER = "<!-- modelbound-skill-check -->";
 
-const mode = (process.env.INPUT_MODE || "full").toLowerCase();
+const mode = (process.env.INPUT_MODE || "check").toLowerCase();
 const publishReport = process.env.INPUT_PUBLISH_REPORT !== "false";
 const apiUrl = (process.env.INPUT_API_URL || "https://modelbound.co").replace(/\/$/, "");
 const minTrust = Number(process.env.INPUT_MIN_TRUST || "0");
@@ -22,6 +22,7 @@ const apiKey = process.env.MODELBOUND_API_KEY;
 const githubToken = process.env.GITHUB_TOKEN;
 const repo = process.env.GITHUB_REPOSITORY;
 const runId = process.env.GITHUB_RUN_ID;
+const githubApi = process.env.GITHUB_API_URL || "https://api.github.com";
 const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
 const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
 
@@ -32,6 +33,11 @@ const defaultGlobs = [
   ".claude/skills/**/SKILL.md",
   ".kiro/skills/**/*.md",
   ".github/skills/**/SKILL.md",
+  ".agents/skills/**/SKILL.md",
+  "**/SKILL.md",
+  "**/CLAUDE.md",
+  "**/AGENTS.md",
+  ".cursorrules",
 ];
 const globInput = process.env.INPUT_SKILLS_GLOB || defaultGlobs.join("\n");
 const patterns = globInput.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
@@ -45,9 +51,11 @@ function setOutput(name, value) {
 function globMatch(relPath, pattern) {
   const re = pattern
     .replace(/\./g, "\\.")
-    .replace(/\*\*/g, "___GLOBSTAR___")
+    .replace(/\*\*\//g, "___DIRS___")
+    .replace(/\*\*/g, "___ANY___")
     .replace(/\*/g, "[^/]*")
-    .replace(/___GLOBSTAR___/g, ".*");
+    .replace(/___DIRS___/g, "(?:.*/)?")
+    .replace(/___ANY___/g, ".*");
   return new RegExp(`^${re}$`).test(relPath);
 }
 
@@ -56,7 +64,7 @@ function matchesAnyGlob(relPath) {
 }
 
 function isSkillPath(relPath) {
-  return /\.(md|mdc)$/i.test(relPath) && matchesAnyGlob(relPath);
+  return /(\.(md|mdc)|\.cursorrules)$/i.test(relPath) && matchesAnyGlob(relPath);
 }
 
 function listAllSkillFiles() {
@@ -126,17 +134,60 @@ function parseSkill(relPath) {
   return { path: relPath, name, description, body_md: raw };
 }
 
+const windows = process.platform === "win32";
+/** npx is a .cmd file on Windows and only runs through a shell there, so arguments are quoted. */
+function npx(args, options) {
+  return spawnSync("npx", windows ? args.map((a) => `"${a}"`) : args, { encoding: "utf8", shell: windows, maxBuffer: 64 * 1024 * 1024, ...options });
+}
+
+/** The free check. Runs from an empty folder so a project's npm settings can't change what runs. */
+function runCheck(files) {
+  const version = process.env.INPUT_CLI_VERSION || "latest";
+  const found = [];
+  for (let i = 0; i < files.length; i += 50) {
+    const r = npx(["-y", `modelbound@${version}`, "--json", "check", ...files.slice(i, i + 50).map((f) => path.resolve(f))], { cwd: os.tmpdir() });
+    const line = (r.stdout || "").split("\n").find((l) => l.startsWith("{"));
+    if (!line) throw new Error(`The check didn't run: ${(r.stderr || r.error?.message || "no output").trim()}`);
+    found.push(...JSON.parse(line).files.map((f, n) => ({ ...f, file: files[i + n] })));
+  }
+  return found;
+}
+
+async function checkMode(files, githubRunUrl) {
+  const results = runCheck(files);
+  const blocking = results.reduce((n, r) => n + r.blocking, 0);
+  const warnings = results.reduce((n, r) => n + r.warnings, 0);
+  const failed = blocking > 0 || (process.env.INPUT_STRICT === "true" && warnings > 0);
+  const lines = ["### Skill check", "", failed ? `**${blocking} to fix, ${warnings} warnings** in ${results.length} file(s)` : `**No unsafe instructions** in ${results.length} file(s), ${warnings} warnings`, ""];
+  for (const r of results) {
+    if (!r.findings.length) continue;
+    lines.push(`**\`${r.file}\`**`);
+    for (const f of r.findings) {
+      lines.push(`- ${f.severity === "blocking" ? "**Unsafe**" : "Warning"}${f.line ? `, line ${f.line}` : ""}: ${f.title}. ${f.fix}`);
+      // Shown on the line in the pull request.
+      const text = `${f.title}. ${f.fix}`.replace(/%/g, "%25").replace(/\r?\n/g, "%0A");
+      console.log(`::${f.severity === "blocking" ? "error" : "warning"} file=${r.file},line=${f.line ?? 1}::${text}`);
+    }
+    lines.push("");
+  }
+  lines.push(`Run it yourself: \`npx modelbound check\``);
+  const markdown = lines.join("\n");
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
+  setOutput("skills-scanned", String(results.length));
+  setOutput("lint-status", blocking ? "fail" : warnings ? "warn" : "pass");
+  setOutput("github-run-url", githubRunUrl);
+  await upsertPrComment(markdown);
+  console.log(`${results.length} file(s), ${blocking} unsafe, ${warnings} warnings`);
+  if (failed) process.exitCode = 1;
+}
+
 function runLint(files) {
   const lines = [];
   let failed = false;
   const lintCwd = os.tmpdir();
   for (const file of files) {
     const absFile = path.resolve(file);
-    const r = spawnSync(
-      "npx",
-      ["-y", `--package=modelbound-mcp@${mcpVersion}`, "modelbound-mcp", "lint", absFile],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], cwd: lintCwd },
-    );
+    const r = npx(["-y", `--package=modelbound-mcp@${mcpVersion}`, "modelbound-mcp", "lint", absFile], { cwd: lintCwd });
     const out = `${r.stdout || ""}${r.stderr || ""}`.trim();
     if (out) lines.push(out);
     if (r.status !== 0) failed = true;
@@ -150,7 +201,7 @@ async function runAudit(files, lintLines) {
   if (!auditMode) return null;
   if (!apiKey) {
     throw new Error(
-      `mode=${mode} requires MODELBOUND_API_KEY. Add it as a repository secret, or use mode=lint for local-only checks.`,
+      `mode=${mode} requires MODELBOUND_API_KEY. Add it as a repository secret, or use mode=check, which needs no account.`,
     );
   }
   const githubRunUrl = `${serverUrl}/${repo}/actions/runs/${runId}`;
@@ -218,26 +269,30 @@ async function upsertPrComment(markdown) {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
   };
-  const listUrl = `${serverUrl}/api/v3/repos/${owner}/${name}/issues/${prNumber}/comments`;
-  const listRes = await fetch(listUrl, { headers });
+  const listUrl = `${githubApi}/repos/${owner}/${name}/issues/${prNumber}/comments`;
+  // Pull requests from forks get a read-only token, so the result stays in the job summary.
+  const listRes = await fetch(listUrl, { headers }).catch(() => null);
+  if (!listRes?.ok) return console.log("Couldn't read the pull request comments; see the job summary for the result.");
   const comments = await listRes.json();
   const existing = Array.isArray(comments)
     ? comments.find((c) => typeof c.body === "string" && c.body.includes(COMMENT_MARKER))
     : null;
   const body = `${COMMENT_MARKER}\n${markdown}`;
+  let sent;
   if (existing?.id) {
-    await fetch(`${serverUrl}/api/v3/repos/${owner}/${name}/issues/comments/${existing.id}`, {
+    sent = await fetch(`${githubApi}/repos/${owner}/${name}/issues/comments/${existing.id}`, {
       method: "PATCH",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ body }),
     });
   } else {
-    await fetch(listUrl, {
+    sent = await fetch(listUrl, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ body }),
     });
   }
+  if (!sent.ok) console.log("Couldn't post a comment (it needs pull-requests: write); see the job summary for the result.");
 }
 
 async function main() {
@@ -258,6 +313,8 @@ async function main() {
 
   console.log(`ModelBound skill check: scanning ${skillFiles.length} file(s) in mode=${mode}`);
   skillFiles.forEach((f) => console.log(`  • ${f}`));
+
+  if (mode === "check") return checkMode(skillFiles, githubRunUrl);
 
   let lintFailed = false;
   let lintLines = [];

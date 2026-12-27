@@ -1,71 +1,48 @@
-# ModelBound Skill Check Action
+# Skill check for GitHub Actions
 
-GitHub Action that lints, trust-scores, and estimates token savings for agent skill files on every pull request.
+Checks the agent skills and rules in a pull request for unsafe commands, leaked keys, hidden instructions and endless retries. Free, with no account or secret.
 
-## Quick start
-
-1. Create an `mb_live_` API key at [modelbound.co/settings/api-keys](https://modelbound.co/settings/api-keys).
-2. Add it as a repository secret: `MODELBOUND_API_KEY`.
-3. Add `.github/workflows/modelbound-skills.yml`:
+## Use it
 
 ```yaml
-name: ModelBound Skill Check
-on:
-  pull_request:
-  push:
-    branches: [main]
+# .github/workflows/skills.yml
+name: Skill check
+on: pull_request
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: write   # only for the comment
 
 jobs:
-  skill-check:
+  skills:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: ModelBound/skill-check-action@v1.0.5
-        with:
-          mode: full
-          scan-all-on-main: true
-        env:
-          MODELBOUND_API_KEY: ${{ secrets.MODELBOUND_API_KEY }}
+      - uses: ModelBound/skill-check-action@v1
 ```
 
-## Inputs
+The job fails when a changed file has an unsafe instruction. Problems are marked on the line, and listed in the job summary and a comment. On pull requests from forks GitHub doesn't allow the comment, so look in the job summary.
 
-| Input | Default | Description |
-| --- | --- | --- |
-| `mode` | `full` | `lint`, `trust`, `optimize`, or `full` |
-| `skills-glob` | see action.yml | Globs for skill files |
-| `publish-report` | `true` | Publish public badge data to modelbound.co |
-| `api-url` | `https://modelbound.co` | API base URL |
-| `min-trust` | `0` | Fail if average trust is below this score |
-| `comment` | `true` | Post a PR summary comment |
-| `mcp-version` | `0.4.6` | Pin for local lint via `modelbound-mcp` |
-| `scan-all-on-main` | `false` | On main pushes with no changed skill files, scan all tracked files matching `skills-glob` (keeps README badges fresh) |
+It reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and files in `.cursor/rules`, `.claude/skills`, `.kiro/skills`, `.github/skills` and `.modelbound`.
 
-## Modes
+## Settings
 
-- **lint** — local SKILL.md lint only (no API key)
-- **trust** — lint + cloud trust scoring
-- **optimize** — lint + optimize dry-run estimate
-- **full** — lint + trust + optimize + public report for README badges
+| Input | Default | What it does |
+|---|---|---|
+| `strict` | `false` | Fail on warnings too. |
+| `skills-glob` | see `action.yml` | Which files to check. |
+| `comment` | `true` | Post the result on the pull request. |
+| `cli-version` | `latest` | Which `modelbound` version to run. |
+| `scan-all-on-main` | `false` | On a push to main with no changed skills, check them all. |
 
-## README badges
+## With the ModelBound platform
 
-After a successful `full` run:
+`mode: trust`, `optimize` or `full` also use the hosted [ModelBound platform](https://modelbound.co/platform), a separate paid product. They need a `MODELBOUND_API_KEY` secret passed under `env`.
 
-```markdown
-[![ModelBound Skill Trust](https://modelbound.co/api/badge/skills.svg?repo=OWNER/REPO)](https://modelbound.co/connect/github-actions?repo=OWNER/REPO)
-[![Skill Lint](https://modelbound.co/api/badge/skills.svg?repo=OWNER/REPO&metric=lint)](https://modelbound.co/connect/github-actions?repo=OWNER/REPO)
-[![Optimize Savings](https://modelbound.co/api/badge/skills.svg?repo=OWNER/REPO&metric=optimize)](https://modelbound.co/connect/github-actions?repo=OWNER/REPO)
-```
+**Changed in 1.2:** `mode` used to be `full` when you left it out, which needs a key. It is now `check`. To keep the platform report, set `mode: full`.
 
-## Links
+## License
 
-- [Setup guide](https://modelbound.co/connect/github-actions)
-- [Starter workflow repo](https://github.com/ModelBound/skill-check)
-- [ModelBound CLI](https://www.npmjs.com/package/modelbound)
+MIT
